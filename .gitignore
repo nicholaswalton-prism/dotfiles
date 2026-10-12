@@ -1,0 +1,25 @@
+/.aws/cli/cache
+/.aws/sso/cache
+/.cache
+/.local/share/atuin
+/.local/share/zinit/completions
+/.local/share/zinit/plugins
+/.local/share/zinit/snippets
+/.ssh
+/.zsh_sessions
+/.zsh_history
+.DS_Store
+Screenshot*.png
+.localized
+/Downloads
+/Library/Accessibility
+/Library/Application Support
+/.atuin/logs
+/.local/share/zinit
+/.local/state/nvim
+/Library/Caches
+/Library
+/Pictures/Photos Library.photoslibrary
+/.zcompdump
+/.CFUserTextEncoding
+/.viminfo
