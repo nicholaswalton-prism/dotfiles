@@ -23,3 +23,4 @@ Screenshot*.png
 /.zcompdump
 /.CFUserTextEncoding
 /.viminfo
+/.config/kitty/kitty.conf.bak
