@@ -13,15 +13,26 @@ The people at the top know the area and domain least, so reviewing the PR
 teaches them the most. Docs, lock files and generated files say little about
 either, so they are ignored by default (see --ignore and --no-default-ignores).
 
-Usage (from inside the repo, on the PR branch):
-    suggest_reviewer.py                      # PR = origin/main...HEAD
-    suggest_reviewer.py --base parent-branch # stacked PR
+Usage (from inside the repo):
+    suggest_reviewer.py 2746 2744            # these PRs, each against its base
+    suggest_reviewer.py --mine               # my ready PRs with no assignee
+    suggest_reviewer.py                      # HEAD against origin/main
+    suggest_reviewer.py --base parent-branch # HEAD against a stacked PR's base
+
+PRs are read from their pushed branches (origin/<head> against origin/<base>),
+so nothing is checked out and a stale local branch doesn't matter.
+
+People to leave out, one per line (name, email or GitHub login; # comments),
+go in ~/.config/suggest_reviewer/exclude; --exclude adds more per run.
 """
 
 import argparse
 import ast
 import fnmatch
 import functools
+import json
+import os
+import re
 import subprocess
 import sys
 import time
@@ -49,14 +60,22 @@ def ignored(f: PurePosixPath, patterns: list[str]) -> bool:
     return any(fnmatch.fnmatch(f.name, pat) for pat in patterns)
 
 
-def changed_files(base: str, ignores: list[str]) -> list[PurePosixPath]:
-    out = git("diff", "--name-only", f"{base}...HEAD")
+def changed_files(
+    base: str, head: str, ignores: list[str]
+) -> list[PurePosixPath]:
+    out = git("diff", "--name-only", f"{base}...{head}")
     paths = (PurePosixPath(f) for f in out.splitlines() if f)
     return [f for f in paths if not ignored(f, ignores)]
 
 
-def commits(since_days: int, ignores: list[str]):
-    """Yield (email, name, timestamp, files) for non-merge commits."""
+@functools.cache
+def commits(since_days: int, ignores: tuple[str, ...]):
+    """(email, name, timestamp, files) for non-merge commits, read once and
+    shared by every PR in a run."""
+    return list(_commits(since_days, list(ignores)))
+
+
+def _commits(since_days: int, ignores: list[str]):
     out = git(
         "log", "--use-mailmap", "--no-merges", f"--since={since_days}.days",
         "--format=\x1e%aE\x1f%aN\x1f%at", "--name-only",
@@ -101,12 +120,22 @@ def is_test(f: PurePosixPath) -> bool:
     )
 
 
+def read(f: PurePosixPath, ref: str | None) -> bytes:
+    """The file at ref, or in the working tree when ref is None."""
+    if ref is None:
+        return Path(REPO_ROOT, f).read_bytes()
+    return subprocess.run(
+        ["git", "show", f"{ref}:{f}"], check=True, capture_output=True
+    ).stdout
+
+
 @functools.cache
-def imports(f: PurePosixPath) -> frozenset[str]:
-    """Non-stdlib top-level modules the file imports, as it is now."""
+def imports(f: PurePosixPath, ref: str | None = None) -> frozenset[str]:
+    """Non-stdlib top-level modules the file imports, at ref (a PR's head) or
+    as it is now in the working tree."""
     try:
-        tree = ast.parse(Path(REPO_ROOT, f).read_bytes())
-    except (OSError, SyntaxError, ValueError):
+        tree = ast.parse(read(f, ref))
+    except (OSError, SyntaxError, ValueError, subprocess.CalledProcessError):
         return frozenset()  # deleted since, or not parseable
     modules = set()
     for node in ast.walk(tree):
@@ -127,7 +156,7 @@ def non_test_imports() -> frozenset[str]:
 
 
 @functools.cache
-def domains(f: PurePosixPath) -> frozenset[str]:
+def domains(f: PurePosixPath, ref: str | None = None) -> frozenset[str]:
     """The file's domains.
 
     Python is too common to tell anyone apart, so a Python file's domains are
@@ -137,51 +166,67 @@ def domains(f: PurePosixPath) -> frozenset[str]:
     """
     if f.suffix not in PYTHON:
         return frozenset({f.suffix or f.name})
-    return frozenset(f"import {m}" for m in imports(f) & non_test_imports())
+    return frozenset(f"import {m}" for m in imports(f, ref) & non_test_imports())
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--base", default="origin/main",
-                        help="ref the PR merges into (default: origin/main)")
-    parser.add_argument("--history-days", type=int, default=365,
-                        help="how far back familiarity counts (default: 365)")
-    parser.add_argument("--active-days", type=int, default=90,
-                        help="a teammate is anyone who committed in this many days (default: 90)")
-    parser.add_argument("--half-life", type=float, default=120,
-                        help="days for a commit's weight to halve (default: 120)")
-    parser.add_argument("--domain-weight", type=float, default=0.1,
-                        help="how much domain counts against area in the ranking (default: 0.1)")
-    parser.add_argument("--exclude", action="append", default=[],
-                        help="email to leave out (repeatable); you are always left out")
-    parser.add_argument("--ignore", action="append", default=[], metavar="GLOB",
-                        help="file-name glob to ignore, e.g. '*.snap' (repeatable)")
-    parser.add_argument("--no-default-ignores", action="store_true",
-                        help="count docs, lock files and generated files: "
-                             + " ".join(DEFAULT_IGNORES))
-    args = parser.parse_args()
+NOREPLY = re.compile(r"^(?:\d+\+)?([^@]+)@users\.noreply\.github\.com$")
+EXCLUDE_FILE = (
+    Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    / "suggest_reviewer"
+    / "exclude"
+)
 
-    global REPO_ROOT
-    REPO_ROOT = git("rev-parse", "--show-toplevel").strip()
-    ignores = args.ignore +([] if args.no_default_ignores else DEFAULT_IGNORES)
-    pr_files = changed_files(args.base, ignores)
+
+def login(email: str) -> str | None:
+    """The GitHub login in a noreply email, if it is one."""
+    m = NOREPLY.match(email)
+    return m.group(1).lower() if m else None
+
+
+def saved_excludes() -> list[str]:
+    try:
+        lines = EXCLUDE_FILE.read_text().splitlines()
+    except FileNotFoundError:
+        return []
+    return [line.split("#")[0].strip() for line in lines if line.split("#")[0].strip()]
+
+
+def gh_json(*args: str):
+    return json.loads(subprocess.run(
+        ["gh", *args], check=True, capture_output=True, text=True
+    ).stdout)
+
+
+PR_FIELDS = "number,title,headRefName,baseRefName,isDraft,assignees"
+
+
+def pull_requests(numbers: list[int], mine: bool) -> list[dict]:
+    if mine:
+        prs = gh_json("pr", "list", "--author", "@me", "--state", "open",
+                      "--limit", "200", "--json", PR_FIELDS)
+        prs = [p for p in prs if not p["isDraft"] and not p["assignees"]]
+        return sorted(prs, key=lambda p: p["number"])
+    return [gh_json("pr", "view", str(n), "--json", PR_FIELDS) for n in numbers]
+
+
+def rank(args, base: str, head: str | None, ignores: list[str],
+         excluded: set[str]):
+    """(changed files, domains, teammates least familiar first), each
+    teammate as (email, total, area, domain, last in area), or None when the
+    PR changes nothing that counts."""
+    pr_files = changed_files(base, head or "HEAD", ignores)
     if not pr_files:
-        raise SystemExit(f"No changes between {args.base} and HEAD "
-                         "once ignored files are left out.")
-    pr_domains = frozenset().union(*map(domains, pr_files))
-
-    me = git("config", "user.email").strip().lower()
-    excluded = {me, *(e.lower() for e in args.exclude)}
+        return None
+    pr_domains = frozenset().union(*(domains(f, head) for f in pr_files))
     now = time.time()
 
     area: dict[str, float] = defaultdict(float)
     domain: dict[str, float] = defaultdict(float)
     last_seen: dict[str, int] = {}
     last_in_area: dict[str, int] = {}
-    names: dict[str, str] = {}
 
-    for email, name, ts, files in commits(args.history_days, ignores):
-        names.setdefault(email, name)
+    for email, name, ts, files in commits(args.history_days, tuple(ignores)):
+        NAMES.setdefault(email, name)
         last_seen[email] = max(last_seen.get(email, 0), ts)
         decay = 0.5 ** ((now - ts) / DAY / args.half_life)
         # Take the commit's best match, so one sweeping commit counts once.
@@ -196,26 +241,109 @@ def main() -> None:
             shared = pr_domains & frozenset().union(*map(domains, files))
             domain[email] += len(shared) / len(pr_domains) * decay
 
+    def is_excluded(e: str) -> bool:
+        return bool({e, NAMES[e].lower(), login(e)} & excluded)
+
     team = [
         e for e, ts in last_seen.items()
-        if e not in excluded
-        and "[bot]" not in names[e]
+        if not is_excluded(e)
+        and "[bot]" not in NAMES[e]
         and now - ts <= args.active_days * DAY
     ]
+
     def total(e: str) -> float:
         return area[e] + args.domain_weight * domain[e]
 
     team.sort(key=lambda e: (total(e), last_in_area.get(e, 0)))
+    ranked = [(e, total(e), area[e], domain[e], last_in_area.get(e)) for e in team]
+    return pr_files, pr_domains, ranked
 
-    print(f"{len(pr_files)} changed files vs {args.base}")
+
+NAMES: dict[str, str] = {}
+
+
+def who(e: str) -> str:
+    gh_login = login(e)
+    return f"{NAMES[e]} (@{gh_login})" if gh_login and gh_login != NAMES[e].lower() \
+        else NAMES[e]
+
+
+def print_table(base: str, result) -> None:
+    pr_files, pr_domains, ranked = result
+    print(f"{len(pr_files)} changed files vs {base}")
     print(f"domains: {', '.join(sorted(pr_domains)) or 'none'}\n")
     print("least familiar first:")
     print(f"{'total':>7}  {'area':>7}  {'domain':>7}  {'last in area':<12}  teammate")
-    for e in team:
-        seen = last_in_area.get(e)
+    for e, t, a, d, seen in ranked:
         when = time.strftime("%Y-%m-%d", time.localtime(seen)) if seen else "never"
-        print(f"{total(e):>7.2f}  {area[e]:>7.2f}  {domain[e]:>7.2f}  "
-              f"{when:<12}  {names[e]} <{e}>")
+        print(f"{t:>7.2f}  {a:>7.2f}  {d:>7.2f}  {when:<12}  {NAMES[e]} <{e}>")
+
+
+def summary(ranked, top: int) -> str:
+    return ", ".join(f"{who(e)} {t:.2f}" for e, t, *_ in ranked[:top]) or "nobody left"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("prs", nargs="*", type=int, metavar="PR",
+                        help="PR numbers, each read against its own base")
+    parser.add_argument("--mine", action="store_true",
+                        help="my open, ready PRs that have no assignee")
+    parser.add_argument("--base", default="origin/main",
+                        help="without PRs: ref HEAD merges into (default: origin/main)")
+    parser.add_argument("--top", type=int, default=3,
+                        help="teammates to show per PR (default: 3)")
+    parser.add_argument("--verbose", action="store_true",
+                        help="the full ranking per PR, with scores and emails")
+    parser.add_argument("--history-days", type=int, default=365,
+                        help="how far back familiarity counts (default: 365)")
+    parser.add_argument("--active-days", type=int, default=90,
+                        help="a teammate is anyone who committed in this many days (default: 90)")
+    parser.add_argument("--half-life", type=float, default=120,
+                        help="days for a commit's weight to halve (default: 120)")
+    parser.add_argument("--domain-weight", type=float, default=0.1,
+                        help="how much domain counts against area in the ranking (default: 0.1)")
+    parser.add_argument("--exclude", action="append", default=[],
+                        help="name, email or GitHub login to leave out (repeatable), "
+                             f"on top of {EXCLUDE_FILE}; you are always left out")
+    parser.add_argument("--ignore", action="append", default=[], metavar="GLOB",
+                        help="file-name glob to ignore, e.g. '*.snap' (repeatable)")
+    parser.add_argument("--no-default-ignores", action="store_true",
+                        help="count docs, lock files and generated files: "
+                             + " ".join(DEFAULT_IGNORES))
+    args = parser.parse_args()
+
+    global REPO_ROOT
+    REPO_ROOT = git("rev-parse", "--show-toplevel").strip()
+    ignores = args.ignore + ([] if args.no_default_ignores else DEFAULT_IGNORES)
+    me = git("config", "user.email").strip().lower()
+    excluded = {me, *(e.lower() for e in saved_excludes() + args.exclude)}
+
+    if not (args.prs or args.mine):
+        result = rank(args, args.base, None, ignores, excluded)
+        if result is None:
+            raise SystemExit(f"No changes between {args.base} and HEAD "
+                             "once ignored files are left out.")
+        if args.verbose:
+            print_table(args.base, result)
+        else:
+            print(summary(result[2], args.top))
+        return
+
+    prs = pull_requests(args.prs, args.mine)
+    if not prs:
+        raise SystemExit("No matching PRs.")
+    git("fetch", "--quiet", "origin")
+    for pr in prs:
+        base, head = f"origin/{pr['baseRefName']}", f"origin/{pr['headRefName']}"
+        result = rank(args, base, head, ignores, excluded)
+        if args.verbose:
+            print(f"===== #{pr['number']} {pr['title']}\n{head} vs {base}")
+            print_table(base, result) if result else print("no counted changes")
+            print()
+        else:
+            ranked = summary(result[2], args.top) if result else "no counted changes"
+            print(f"#{pr['number']}  {ranked}")
 
 
 if __name__ == "__main__":
