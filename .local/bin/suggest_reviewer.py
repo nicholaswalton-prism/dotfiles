@@ -26,7 +26,7 @@ People to leave out, one per line (name, email or GitHub login; # comments),
 go in ~/.config/suggest_reviewer/exclude; --exclude adds more per run.
 Teammates show with their GitHub login, looked up from their newest commit
 and cached in ~/.cache/suggest_reviewer/logins.json. --request asks each
-PR's top teammate for a review.
+PR's top teammate for a review. A score marked = ties with its neighbour.
 """
 
 import argparse
@@ -311,19 +311,41 @@ def who(e: str) -> str:
     return f"{NAMES[e]} (@{gh_login})" if gh_login else NAMES[e]
 
 
+NO_AREA = "nobody ranked has touched these files: ranked by domain alone"
+
+
+def no_area(ranked) -> bool:
+    """Whether area tells nobody apart, so domain alone ranks them."""
+    return bool(ranked) and all(a == 0 for _, _, a, _, _ in ranked)
+
+
+def score(ranked, i: int) -> str:
+    """Teammate i's total, marked with = when a neighbour shows the same."""
+    shown = f"{ranked[i][1]:.2f}"
+    tied = any(
+        0 <= j < len(ranked) and f"{ranked[j][1]:.2f}" == shown for j in (i - 1, i + 1)
+    )
+    return f"={shown}" if tied else shown
+
+
 def print_table(base: str, result) -> None:
     pr_files, pr_domains, ranked = result
     print(f"{len(pr_files)} changed files vs {base}")
     print(f"domains: {', '.join(sorted(pr_domains)) or 'none'}\n")
-    print("least familiar first:")
+    if no_area(ranked):
+        print(f"{NO_AREA}\n")
+    print("least familiar first (= marks a tie):")
     print(f"{'total':>7}  {'area':>7}  {'domain':>7}  {'last in area':<12}  teammate")
-    for e, t, a, d, seen in ranked:
+    for i, (e, t, a, d, seen) in enumerate(ranked):
         when = time.strftime("%Y-%m-%d", time.localtime(seen)) if seen else "never"
-        print(f"{t:>7.2f}  {a:>7.2f}  {d:>7.2f}  {when:<12}  {who(e)} <{e}>")
+        print(f"{score(ranked, i):>7}  {a:>7.2f}  {d:>7.2f}  {when:<12}  {who(e)} <{e}>")
 
 
 def summary(ranked, top: int) -> str:
-    return ", ".join(f"{who(e)} {t:.2f}" for e, t, *_ in ranked[:top]) or "nobody left"
+    line = ", ".join(
+        f"{who(e)} {score(ranked, i)}" for i, (e, *_) in enumerate(ranked[:top])
+    ) or "nobody left"
+    return f"{line}  ({NO_AREA})" if no_area(ranked) else line
 
 
 def request_review(number: int, ranked) -> None:
