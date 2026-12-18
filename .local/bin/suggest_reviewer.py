@@ -24,6 +24,9 @@ so nothing is checked out and a stale local branch doesn't matter.
 
 People to leave out, one per line (name, email or GitHub login; # comments),
 go in ~/.config/suggest_reviewer/exclude; --exclude adds more per run.
+Teammates show with their GitHub login, looked up from their newest commit
+and cached in ~/.cache/suggest_reviewer/logins.json. --request asks each
+PR's top teammate for a review.
 """
 
 import argparse
@@ -78,11 +81,12 @@ def commits(since_days: int, ignores: tuple[str, ...]):
 def _commits(since_days: int, ignores: list[str]):
     out = git(
         "log", "--use-mailmap", "--no-merges", f"--since={since_days}.days",
-        "--format=\x1e%aE\x1f%aN\x1f%at", "--name-only",
+        "--format=\x1e%aE\x1f%aN\x1f%at\x1f%H", "--name-only",
     )
     for record in out.split("\x1e")[1:]:
         header, _, body = record.partition("\n")
-        email, name, ts = header.split("\x1f")
+        email, name, ts, sha = header.split("\x1f")
+        LATEST_SHA.setdefault(email.lower(), sha)  # git log runs newest first
         files = [PurePosixPath(f) for f in body.splitlines() if f]
         files = [f for f in files if not ignored(f, ignores)]
         yield email.lower(), name, int(ts), files
@@ -177,10 +181,50 @@ EXCLUDE_FILE = (
 )
 
 
+LATEST_SHA: dict[str, str] = {}  # each author's newest commit
+LOGIN_CACHE = (
+    Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    / "suggest_reviewer"
+    / "logins.json"
+)
+
+
 def login(email: str) -> str | None:
     """The GitHub login in a noreply email, if it is one."""
     m = NOREPLY.match(email)
     return m.group(1).lower() if m else None
+
+
+@functools.cache
+def _login_cache() -> dict[str, str | None]:
+    try:
+        return json.loads(LOGIN_CACHE.read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+@functools.cache
+def repo_name() -> str:
+    return gh_json("repo", "view", "--json", "nameWithOwner")["nameWithOwner"]
+
+
+def github_login(email: str) -> str | None:
+    """The author's GitHub login: from a noreply email, else from GitHub's
+    record of their newest commit here, cached in LOGIN_CACHE. None if
+    GitHub doesn't tie the commit's email to an account."""
+    if found := login(email):
+        return found
+    cache = _login_cache()
+    if email not in cache and email in LATEST_SHA:
+        try:
+            commit = gh_json("api", f"repos/{repo_name()}/commits/{LATEST_SHA[email]}")
+        except subprocess.CalledProcessError:
+            return None  # not pushed, or GitHub unreachable: try again next run
+        author = commit.get("author") or {}
+        cache[email] = author.get("login", "").lower() or None
+        LOGIN_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        LOGIN_CACHE.write_text(json.dumps(cache, indent=1, sort_keys=True))
+    return cache.get(email)
 
 
 def saved_excludes() -> list[str]:
@@ -242,7 +286,7 @@ def rank(args, base: str, head: str | None, ignores: list[str],
             domain[email] += len(shared) / len(pr_domains) * decay
 
     def is_excluded(e: str) -> bool:
-        return bool({e, NAMES[e].lower(), login(e)} & excluded)
+        return bool({e, NAMES[e].lower(), login(e), _login_cache().get(e)} & excluded)
 
     team = [
         e for e, ts in last_seen.items()
@@ -263,9 +307,8 @@ NAMES: dict[str, str] = {}
 
 
 def who(e: str) -> str:
-    gh_login = login(e)
-    return f"{NAMES[e]} (@{gh_login})" if gh_login and gh_login != NAMES[e].lower() \
-        else NAMES[e]
+    gh_login = github_login(e)
+    return f"{NAMES[e]} (@{gh_login})" if gh_login else NAMES[e]
 
 
 def print_table(base: str, result) -> None:
@@ -276,11 +319,24 @@ def print_table(base: str, result) -> None:
     print(f"{'total':>7}  {'area':>7}  {'domain':>7}  {'last in area':<12}  teammate")
     for e, t, a, d, seen in ranked:
         when = time.strftime("%Y-%m-%d", time.localtime(seen)) if seen else "never"
-        print(f"{t:>7.2f}  {a:>7.2f}  {d:>7.2f}  {when:<12}  {NAMES[e]} <{e}>")
+        print(f"{t:>7.2f}  {a:>7.2f}  {d:>7.2f}  {when:<12}  {who(e)} <{e}>")
 
 
 def summary(ranked, top: int) -> str:
     return ", ".join(f"{who(e)} {t:.2f}" for e, t, *_ in ranked[:top]) or "nobody left"
+
+
+def request_review(number: int, ranked) -> None:
+    """Ask the top-ranked teammate with a GitHub login to review the PR."""
+    for e, *_ in ranked:
+        if gh_login := github_login(e):
+            subprocess.run(
+                ["gh", "pr", "edit", str(number), "--add-reviewer", gh_login],
+                check=True, capture_output=True,
+            )
+            print(f"    requested a review from @{gh_login}")
+            return
+    print("    nobody ranked has a GitHub login to request")
 
 
 def main() -> None:
@@ -293,6 +349,9 @@ def main() -> None:
                         help="without PRs: ref HEAD merges into (default: origin/main)")
     parser.add_argument("--top", type=int, default=3,
                         help="teammates to show per PR (default: 3)")
+    parser.add_argument("--request", action="store_true",
+                        help="with PRs: request a review from each PR's top "
+                             "teammate who has a GitHub login")
     parser.add_argument("--verbose", action="store_true",
                         help="the full ranking per PR, with scores and emails")
     parser.add_argument("--history-days", type=int, default=365,
@@ -319,6 +378,8 @@ def main() -> None:
     me = git("config", "user.email").strip().lower()
     excluded = {me, *(e.lower() for e in saved_excludes() + args.exclude)}
 
+    if args.request and not (args.prs or args.mine):
+        parser.error("--request needs PR numbers or --mine")
     if not (args.prs or args.mine):
         result = rank(args, args.base, None, ignores, excluded)
         if result is None:
@@ -344,6 +405,8 @@ def main() -> None:
         else:
             ranked = summary(result[2], args.top) if result else "no counted changes"
             print(f"#{pr['number']}  {ranked}")
+        if args.request and result:
+            request_review(pr["number"], result[2])
 
 
 if __name__ == "__main__":
